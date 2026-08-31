@@ -7,14 +7,15 @@ API poller that collects HTX (Huobi) **account / exchange activity** for the las
 ```
 HTX APIs                                   Coralogix Logs API
 GET /v1/query/deposit-withdraw        ┐
-GET /v1/account/history               ┤ →  poller  →  POST /logs/v1/singles
+GET /v1/account/history               ┤
+GET /v1/api/c2c/order/history         ┤ →  poller  →  POST /logs/v1/singles
 GET /v1/order/matchresults (optional) ┘                   application: htx
 GET /v1/order/history      (optional)                     subsystem: exchange-logs
 ```
 
 Production mode is **cron every 5 minutes** with `--once`. Overlaps are safe because the poller checkpoints event IDs in `state.json`.
 
-HTX does not expose a single account-audit endpoint. This integration polls the official history APIs that cover deposits, withdrawals, wallet transfers (account ledger), and optionally trades/orders.
+HTX does not expose a single account-audit endpoint. This integration polls the official history APIs that cover deposits, withdrawals, wallet transfers (account ledger), C2C orders, and optionally trades/orders.
 
 ## APIs used
 
@@ -23,6 +24,7 @@ HTX does not expose a single account-audit endpoint. This integration polls the 
 | Pull | HTX `GET /v1/query/deposit-withdraw` (`type=deposit`) | HMAC-SHA256 Signature v2 |
 | Pull | HTX `GET /v1/query/deposit-withdraw` (`type=withdraw`) | HMAC-SHA256 Signature v2 |
 | Pull | HTX `GET /v1/account/history` (`transact-types=transfer`) | HMAC-SHA256 Signature v2 |
+| Pull | HTX `GET /v1/api/c2c/order/history` | HMAC-SHA256 Signature v2 |
 | Pull | HTX `GET /v1/order/matchresults` (optional) | HMAC-SHA256 Signature v2, requires `HTX_SYMBOLS` |
 | Pull | HTX `GET /v1/order/history` (optional) | HMAC-SHA256 Signature v2 |
 | Push | Coralogix `POST https://ingress.<domain>/logs/v1/singles` | Send-Your-Data API key (Bearer) |
@@ -59,7 +61,7 @@ Edit `.env`:
 HTX_API_KEY=...
 HTX_API_SECRET=...
 HTX_BASE_URL=https://api.huobi.pro
-HTX_SOURCES=deposit,withdraw,transfer
+HTX_SOURCES=deposit,withdraw,transfer,c2c
 
 CORALOGIX_SEND_YOUR_DATA_KEY=...
 CORALOGIX_DOMAIN=eu1.coralogix.com
@@ -97,7 +99,7 @@ This sleeps `POLL_INTERVAL_SECONDS` (default `300`) between cycles. Prefer cron 
 HTX symbols are lowercase with no separator (`btcusdt`):
 
 ```bash
-HTX_SOURCES=deposit,withdraw,transfer,trade,order
+HTX_SOURCES=deposit,withdraw,transfer,c2c,trade,order
 HTX_SYMBOLS=btcusdt,ethusdt
 ```
 
@@ -206,9 +208,10 @@ In **Explore** / **Logs**:
 
 Useful fields inside `text`:
 
-- `event_source`: `htx_deposit`, `htx_withdraw`, `htx_transfer`, `htx_trade`, `htx_order`
+- `event_source`: `htx_deposit`, `htx_withdraw`, `htx_transfer`, `htx_c2c`, `htx_trade`, `htx_order`
 - Deposit / withdraw: `currency`, `amount`, `chain`, `tx-hash`, `state`, `address`
 - Transfer: `record-id`, `transact-amt`, `transact-type`, `account-id`
+- C2C: `orderId`, `state`, `createTime`
 - Trade / order: `symbol`, `trade-id` / `id`, `state`
 
 ## CLI
@@ -238,6 +241,7 @@ python ship_htx_to_coralogix.py --help
 | `err-code=api-key-access-denied` | Read permission missing, or host IP not allowlisted. |
 | `err-code=api-timestamp-invalid` | Host clock drift. Enable NTP. |
 | Transfer returned no accounts | `GET /v1/account/accounts` found no working accounts for `HTX_ACCOUNT_TYPES`. |
+| C2C returned empty or unauthorized | No C2C activity in the window, or the key cannot read C2C history. Remove `c2c` from `HTX_SOURCES` if unused. |
 | No logs in Coralogix | Wrong `CORALOGIX_DOMAIN`, or Explore time range misses event timestamps. |
 | `Missing required environment variable` | `.env` missing in the cron working directory. |
 

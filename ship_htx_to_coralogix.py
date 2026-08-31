@@ -9,6 +9,7 @@ Default sources (read permission only):
   GET /v1/query/deposit-withdraw   (type=deposit)
   GET /v1/query/deposit-withdraw   (type=withdraw)
   GET /v1/account/history          (transact-types=transfer)
+  GET /v1/api/c2c/order/history
 
 Optional:
   GET /v1/order/matchresults
@@ -55,11 +56,14 @@ SOURCE_MAX_WINDOW_MS = {
     "deposit": 30 * DAY_MS,
     "withdraw": 30 * DAY_MS,
     "transfer": HOUR_MS - 1000,
+    "c2c": 90 * DAY_MS - 1000,
     "trade": 48 * HOUR_MS - 1000,
     "order": 48 * HOUR_MS - 1000,
 }
 
-DEFAULT_SOURCES = ["deposit", "withdraw", "transfer"]
+C2C_PAGE_SIZE = 100
+
+DEFAULT_SOURCES = ["deposit", "withdraw", "transfer", "c2c"]
 OPTIONAL_SOURCES = {"trade", "order"}
 KNOWN_SOURCES = set(DEFAULT_SOURCES) | OPTIONAL_SOURCES
 DEFAULT_ACCOUNT_TYPES = ["spot"]
@@ -166,6 +170,7 @@ def event_timestamp_ms(event: Dict[str, Any]) -> Optional[int]:
             "updated-at",
             "transact-time",
             "finished-at",
+            "createTime",
             "createdAt",
             "updatedAt",
             "timestamp",
@@ -183,6 +188,8 @@ def event_id_for(source: str, event: Dict[str, Any]) -> str:
         return str(event_get(event, "id", "tx-hash", "txHash") or "")
     if source == "transfer":
         return str(event_get(event, "record-id", "recordId", "id") or "")
+    if source == "c2c":
+        return str(event_get(event, "orderId", "order-id", "id", "query_id") or "")
     if source == "trade":
         trade_id = event_get(event, "trade-id", "tradeId", "id")
         symbol = event_get(event, "symbol") or ""
@@ -213,6 +220,12 @@ def map_severity(source: str, event: Dict[str, Any]) -> int:
         return WITHDRAW_STATE_SEVERITY.get(state, 4)
     if kind == "order":
         return ORDER_STATE_SEVERITY.get(state, 3)
+    if kind == "c2c":
+        if state in {"failed", "appeal", "appealing", "rejected"}:
+            return 5
+        if state in {"canceled", "cancelled", "pending", "unpaid"}:
+            return 4
+        return 3
     if kind == "transfer":
         amount = event_get(event, "transact-amt", "transactAmt")
         try:
@@ -532,6 +545,42 @@ class HtxClient:
         rows = payload.get("data") if isinstance(payload, dict) else None
         return [row for row in (rows or []) if isinstance(row, dict)]
 
+    def fetch_c2c_orders(self, start_ms: int, end_ms: int) -> List[Dict[str, Any]]:
+        events: List[Dict[str, Any]] = []
+        from_id: Optional[int] = None
+        while True:
+            params: Dict[str, Any] = {
+                "startTime": start_ms,
+                "endTime": end_ms,
+                "direct": "next",
+                "limit": C2C_PAGE_SIZE,
+            }
+            if from_id is not None:
+                params["fromId"] = from_id
+            payload = self._request("GET", "/v1/api/c2c/order/history", params=params)
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(data, list):
+                page = [row for row in data if isinstance(row, dict)]
+            elif isinstance(data, dict):
+                rows = data.get("data") or data.get("list") or []
+                page = [row for row in rows if isinstance(row, dict)]
+            else:
+                page = []
+            events.extend(page)
+            if len(page) < C2C_PAGE_SIZE:
+                break
+            next_from = event_get(page[-1], "query_id", "id", "orderId")
+            if next_from is None:
+                break
+            try:
+                next_id = int(next_from)
+            except (TypeError, ValueError):
+                break
+            if next_id == from_id:
+                break
+            from_id = next_id
+        return events
+
 
 class CoralogixShipper:
     def __init__(
@@ -808,6 +857,22 @@ def poll_sources(
                 extra={"accountType": account_type, "accountId": account_id},
                 log_label=f"Transfer {account_type}:{account_id}",
             )
+
+    if "c2c" in sources:
+        try:
+            total += poll_source_windows(
+                "c2c",
+                "c2c",
+                htx.fetch_c2c_orders,
+                shipper,
+                state,
+                lookback_minutes=lookback_minutes,
+                now_ms=now_ms,
+                dry_run=dry_run,
+                log_label="C2C",
+            )
+        except Exception as exc:
+            LOGGER.error("C2C failed: %s", exc)
 
     if "trade" in sources:
         for symbol in symbols:
